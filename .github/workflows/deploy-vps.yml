@@ -115,6 +115,41 @@ jobs:
           fi
           docker build --progress=plain --file "$RESOLVED_DIR/Dockerfile" --tag "$image" "$RESOLVED_DIR"
 
+          # Proxy de migracao antigo competindo pela rota do dominio oficial
+          docker rm -f grupomaisb-site-migration-proxy >/dev/null 2>&1 || true
+
+          # Remove a rota de homologacao do compose externo de producao, se ainda existir
+          python3 - "$COMPOSE_FILE" <<'PYEOF'
+          import json, shutil, sys
+          path = sys.argv[1]
+          with open(path) as f:
+              data = json.load(f)
+          changed = False
+          for svc in (data.get("services") or {}).values():
+              labels = svc.get("labels")
+              if isinstance(labels, dict):
+                  for k, v in list(labels.items()):
+                      if isinstance(v, str) and "suporteide.digital" in v:
+                          new = v.replace(" || Host(`grupomaisb.suporteide.digital`)", "").replace("Host(`grupomaisb.suporteide.digital`) || ", "")
+                          if new != v:
+                              labels[k] = new
+                              changed = True
+              elif isinstance(labels, list):
+                  for i, item in enumerate(labels):
+                      if isinstance(item, str) and "suporteide.digital" in item:
+                          new = item.replace(" || Host(`grupomaisb.suporteide.digital`)", "").replace("Host(`grupomaisb.suporteide.digital`) || ", "")
+                          if new != item:
+                              labels[i] = new
+                              changed = True
+          if changed:
+              shutil.copyfile(path, path + ".bak-homologacao")
+              with open(path, "w") as f:
+                  json.dump(data, f, indent=2)
+              print("Rota de homologacao removida do compose de producao.")
+          else:
+              print("Compose de producao ja sem rota de homologacao.")
+          PYEOF
+
           compose_override="$(mktemp --suffix=.yml /tmp/grupomaisb-site-compose.XXXXXX)"
           trap 'rm -f "$compose_override"' EXIT
           printf 'services:\n  web:\n    image: %s\n' "$image" > "$compose_override"
@@ -180,3 +215,21 @@ jobs:
             exit 1
           fi
           echo "Production login endpoint uses the email-and-password session contract."
+
+      - name: Verify site is live on official domain
+        run: |
+          set -euo pipefail
+          for domain in grupomaisbarato.com.br www.grupomaisbarato.com.br; do
+            ok=""
+            for attempt in $(seq 1 12); do
+              code=$(curl -sL -o /dev/null -w "%{http_code}" --max-time 15 "https://$domain/" || echo "000")
+              echo "$domain tentativa $attempt: HTTP $code"
+              if [ "$code" = "200" ]; then ok=1; break; fi
+              sleep 10
+            done
+            if [ -z "$ok" ]; then
+              echo "ERRO: $domain nao respondeu 200 apos o deploy" >&2
+              exit 1
+            fi
+          done
+          echo "Todos os dominios respondendo 200."
